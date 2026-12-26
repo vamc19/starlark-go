@@ -250,6 +250,10 @@ type resolver struct {
 	// assigned exactly once.
 	unassigned map[*Binding]bool
 
+	// isInstanceTypeUses records identifiers in the type operand of an
+	// isinstance expression, so that lookupLexical can reject type parameters.
+	isInstanceTypeUses map[*syntax.Ident]bool
+
 	loops   int // number of enclosing for/while loops in current function (or file, if top-level)
 	ifstmts int // number of enclosing if statements loops
 
@@ -558,6 +562,70 @@ func (r *resolver) typeExpr(e syntax.Expr) {
 	}
 }
 
+// isInstanceTypeExpr resolves and validates the type operand of an
+// isinstance expression. Unlike annotations, identifiers in this type
+// expression may be evaluated at run time, so they are recorded as ordinary
+// uses (which may create cells and free variables). Parameterized collection
+// annotations and tuple types are statically rejected by the spec.
+func (r *resolver) isInstanceTypeExpr(e syntax.Expr) {
+	switch e := e.(type) {
+	case *syntax.Ident:
+		r.isInstanceIdent(e)
+
+	case *syntax.DotExpr:
+		r.isInstanceTypeExpr(e.X)
+
+	case *syntax.BinaryExpr:
+		if e.Op != syntax.PIPE {
+			r.errorf(e.OpPos, "invalid operator in type expression: %s", e.Op)
+			return
+		}
+		r.isInstanceTypeExpr(e.X)
+		r.isInstanceTypeExpr(e.Y)
+
+	case *syntax.ParenExpr:
+		r.isInstanceTypeExpr(e.X)
+
+	case *syntax.IndexExpr:
+		if isCollectionTypeName(e.X) {
+			r.errorf(syntax.Start(e), "isinstance cannot be used with parameterized collection types")
+		} else {
+			r.errorf(syntax.Start(e), "isinstance cannot be used with parameterized types")
+		}
+		// Resolve the operands so that undefined names are still reported.
+		r.typeExpr(e.X)
+		r.typeExpr(e.Y)
+
+	case *syntax.TupleExpr:
+		// A parenthesized tuple type like (int, str) specifies element types.
+		r.errorf(syntax.Start(e), "isinstance cannot be used with parameterized collection types")
+		for _, x := range e.List {
+			r.typeExpr(x)
+		}
+
+	case *syntax.EllipsisExpr:
+		r.errorf(e.Ellipsis, "isinstance cannot be used with ellipsis")
+
+	case *syntax.Literal, *syntax.ListExpr, *syntax.DictExpr, *syntax.DictEntry:
+		r.errorf(syntax.Start(e), "invalid type expression")
+
+	default:
+		r.errorf(syntax.Start(e), "invalid type expression")
+	}
+}
+
+// isInstanceIdent records an identifier appearing in the type operand of an
+// isinstance expression. Such identifiers are runtime uses, so they may create
+// cells and free variables; they are also checked against type parameters during
+// lexical lookup (after all local bindings are known).
+func (r *resolver) isInstanceIdent(id *syntax.Ident) {
+	if r.isInstanceTypeUses == nil {
+		r.isInstanceTypeUses = make(map[*syntax.Ident]bool)
+	}
+	r.isInstanceTypeUses[id] = true
+	r.use(id)
+}
+
 // bindTypeParam binds a type parameter in the current type parameter block.
 func (r *resolver) bindTypeParam(id *syntax.Ident) {
 	if bind, ok := r.env.bindings[id.Name]; ok {
@@ -591,22 +659,6 @@ func (r *resolver) defAnnotations(def *syntax.DefStmt) {
 	if def.ReturnType != nil {
 		r.typeExpr(def.ReturnType)
 	}
-}
-
-// isParameterizedCollectionType reports whether the type expression
-// denotes a collection type with element, key, or value types,
-// as in list[int] or dict[str, int].
-func isParameterizedCollectionType(e syntax.Expr) bool {
-	switch e := e.(type) {
-	case *syntax.ParenExpr:
-		return isParameterizedCollectionType(e.X)
-	case *syntax.BinaryExpr:
-		return e.Op == syntax.PIPE &&
-			(isParameterizedCollectionType(e.X) || isParameterizedCollectionType(e.Y))
-	case *syntax.IndexExpr:
-		return isCollectionTypeName(e.X)
-	}
-	return false
 }
 
 func isCollectionTypeName(e syntax.Expr) bool {
@@ -1064,12 +1116,7 @@ func (r *resolver) expr(e syntax.Expr) {
 
 	case *syntax.IsInstanceExpr:
 		r.expr(e.X)
-		r.typeExpr(e.Type)
-		if isParameterizedCollectionType(e.Type) {
-			r.errorf(syntax.Start(e.Type), "isinstance cannot be used with parameterized collection types")
-		} else {
-			r.errorf(e.IsInstance, "isinstance expressions are not supported yet")
-		}
+		r.isInstanceTypeExpr(e.Type)
 
 	case *syntax.EllipsisExpr:
 		r.errorf(e.Ellipsis, "unexpected ellipsis")
@@ -1228,6 +1275,10 @@ func (r *resolver) lookupLexical(use use, env *block) (bind *Binding) {
 	// Defined in this block?
 	bind, ok := env.bindings[use.id.Name]
 	if ok && bind.Scope == TypeParam {
+		if r.isInstanceTypeUses[use.id] {
+			r.errorf(use.id.NamePos, "type parameter %s cannot be used in isinstance", use.id.Name)
+			return bind
+		}
 		// A type parameter is not a runtime binding, but it may
 		// shadow a value binding in an enclosing block. Keep looking.
 		return r.lookupLexical(use, env.parent)

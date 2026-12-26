@@ -685,8 +685,28 @@ loop:
 			sp++
 
 		case compile.TYPEALIAS:
-			stack[sp] = &TypeAlias{Name: f.Prog.Names[arg]}
+			desc := &f.Prog.TypeDescs[arg]
+			stack[sp] = &TypeAlias{
+				Name:   desc.Name,
+				desc:   desc,
+				module: fn.module,
+				locals: locals,
+			}
 			sp++
+
+		case compile.ISINSTANCE:
+			x := stack[sp-1]
+			desc := &f.Prog.TypeDescs[arg]
+			ok, err2 := isInstanceValue(x, desc, typeEnv{
+				module:   fn.module,
+				locals:   locals,
+				freevars: fn.freevars,
+			})
+			if err2 != nil {
+				err = err2
+				break loop
+			}
+			stack[sp-1] = Bool(ok)
 
 		default:
 			err = fmt.Errorf("unimplemented: %s", op)

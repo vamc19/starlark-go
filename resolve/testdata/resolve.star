@@ -530,7 +530,7 @@ def f(x: float) -> float:
 
 ---
 # option:typeannotations
-_ = isinstance(1, float) ### "isinstance expressions are not supported yet"
+_ = isinstance(1, float)
 
 ---
 # option:typeannotations
@@ -539,6 +539,15 @@ _ = isinstance([], list[int]) ### "isinstance cannot be used with parameterized 
 ---
 # option:typeannotations
 _ = isinstance(None, float | list[int]) ### "isinstance cannot be used with parameterized collection types"
+
+---
+# option:typeannotations
+_ = isinstance(1, (int, str)) ### "isinstance cannot be used with parameterized collection types"
+
+---
+# option:typeannotations
+def f[T]():
+    return isinstance(1, T) ### "type parameter T cannot be used in isinstance"
 
 ---
 # Type-only names are not special: they resolve like value names.

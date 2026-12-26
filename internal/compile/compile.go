@@ -46,7 +46,7 @@ var Disassemble = false
 const debug = false // make code generation verbose, for debugging the compiler
 
 // Increment this to force recompilation of saved bytecode files.
-const Version = 15
+const Version = 16
 
 type Opcode uint8
 
@@ -146,10 +146,11 @@ const (
 	CALL_KW     // fn positional named       **kwargs CALL_KW<n>     result
 	CALL_VAR_KW // fn positional named *args **kwargs CALL_VAR_KW<n> result
 
-	TYPEALIAS //                 - TYPEALIAS<name>    typealias
+	TYPEALIAS  //                - TYPEALIAS<desc>     typealias
+	ISINSTANCE //                x ISINSTANCE<desc>    bool
 
 	OpcodeArgMin = JMP
-	OpcodeMax    = TYPEALIAS
+	OpcodeMax    = ISINSTANCE
 )
 
 // TODO(adonovan): add dynamic checks for missing opcodes in the tables below.
@@ -220,6 +221,7 @@ var opcodeNames = [...]string{
 	TILDE:        "tilde",
 	TRUE:         "true",
 	TYPEALIAS:    "typealias",
+	ISINSTANCE:   "isinstance",
 	UMINUS:       "uminus",
 	UNIVERSAL:    "universal",
 	UNPACK:       "unpack",
@@ -294,6 +296,7 @@ var stackEffect = [...]int8{
 	STAR:         -1,
 	TRUE:         +1,
 	TYPEALIAS:    +1,
+	ISINSTANCE:   0,
 	UMINUS:       0,
 	UNIVERSAL:    +1,
 	UNPACK:       variableStackEffect,
@@ -317,10 +320,41 @@ type Program struct {
 	Loads     []Binding // name (really, string) and position of each load stmt
 	Names     []string  // names of attributes and predeclared variables
 	Constants []any     // = string | int64 | float64 | *big.Int | Bytes
+	TypeDescs []TypeDesc
 	Functions []*Funcode
 	Globals   []Binding // for error messages and tracing
 	Toplevel  *Funcode  // module initialization function
 	Recursion bool      // disable recursion check for functions in this file
+}
+
+// A TypeKind identifies the kind of a leaf in a compiled type descriptor.
+type TypeKind uint8
+
+const (
+	// TypeRef denotes a runtime value loaded from a binding and optionally
+	// followed by a chain of attribute selections. The value must denote a
+	// type when the descriptor is evaluated.
+	TypeRef TypeKind = iota
+	// TypeUnsupported denotes a type expression that cannot be used by
+	// isinstance (for example, a parameterized collection or a type parameter).
+	TypeUnsupported
+)
+
+// A TypeLeaf is one alternative of a type descriptor. A descriptor with
+// multiple leaves denotes a union; the value matches if any leaf matches.
+type TypeLeaf struct {
+	Kind  TypeKind
+	Scope resolve.Scope // for TypeRef
+	Index uint32        // for TypeRef
+	Name  string        // binding name for TypeRef, or alias name
+	Path  []string      // attribute selections following the binding
+	Msg   string        // error message for TypeUnsupported
+}
+
+// A TypeDesc describes a type expression compiled from the AST.
+type TypeDesc struct {
+	Name   string // non-empty for a type alias statement
+	Leaves []TypeLeaf
 }
 
 // The type of a bytes literal value, to distinguish from text string.
@@ -888,8 +922,12 @@ func PrintOp(fn *Funcode, pc uint32, op Opcode, arg uint32) {
 		comment = fn.Locals[arg].Name
 	case SETGLOBAL, GLOBAL:
 		comment = fn.Prog.Globals[arg].Name
-	case ATTR, SETFIELD, PREDECLARED, UNIVERSAL, TYPEALIAS:
+	case ATTR, SETFIELD, PREDECLARED, UNIVERSAL:
 		comment = fn.Prog.Names[arg]
+	case TYPEALIAS:
+		comment = fn.Prog.TypeDescs[arg].Name
+	case ISINSTANCE:
+		comment = fmt.Sprintf("type#%d", arg)
 	case FREE:
 		comment = fn.FreeVars[arg].Name
 	case CALL, CALL_VAR, CALL_KW, CALL_VAR_KW:
@@ -978,6 +1016,14 @@ func (pcomp *pcomp) constantIndex(v any) uint32 {
 		pcomp.constants[v] = index
 		pcomp.prog.Constants = append(pcomp.prog.Constants, v)
 	}
+	return index
+}
+
+// typeDescIndex returns the index of the specified type descriptor
+// within the type descriptor pool, adding it if necessary.
+func (pcomp *pcomp) typeDescIndex(desc TypeDesc) uint32 {
+	index := uint32(len(pcomp.prog.TypeDescs))
+	pcomp.prog.TypeDescs = append(pcomp.prog.TypeDescs, desc)
 	return index
 }
 
@@ -1175,7 +1221,9 @@ func (fcomp *fcomp) stmt(stmt syntax.Stmt) {
 		// The local/global slot already exists (computed by the resolver).
 
 	case *syntax.TypeAliasStmt:
-		fcomp.emit1(TYPEALIAS, fcomp.pcomp.nameIndex(stmt.Name.Name))
+		desc := fcomp.typeDesc(stmt.Value)
+		desc.Name = stmt.Name.Name
+		fcomp.emit1(TYPEALIAS, fcomp.pcomp.typeDescIndex(desc))
 		fcomp.set(stmt.Name)
 
 	case *syntax.DefStmt:
@@ -1462,6 +1510,12 @@ func (fcomp *fcomp) expr(e syntax.Expr) {
 		// cast(T, x) is x at evaluation time
 		fcomp.expr(e.X)
 
+	case *syntax.IsInstanceExpr:
+		fcomp.expr(e.X)
+		desc := fcomp.typeDesc(e.Type)
+		fcomp.setPos(e.IsInstance)
+		fcomp.emit1(ISINSTANCE, fcomp.pcomp.typeDescIndex(desc))
+
 	case *syntax.CallExpr:
 		fcomp.call(e)
 
@@ -1472,6 +1526,107 @@ func (fcomp *fcomp) expr(e syntax.Expr) {
 		start, _ := e.Span()
 		log.Panicf("%s: unexpected expr %T", start, e)
 	}
+}
+
+// typeDesc lowers a type expression to a runtime descriptor.
+func (fcomp *fcomp) typeDesc(e syntax.Expr) TypeDesc {
+	switch e := e.(type) {
+	case *syntax.ParenExpr:
+		return fcomp.typeDesc(e.X)
+
+	case *syntax.BinaryExpr:
+		if e.Op != syntax.PIPE {
+			return unsupportedTypeDesc("invalid type expression")
+		}
+		x := fcomp.typeDesc(e.X)
+		y := fcomp.typeDesc(e.Y)
+		leaves := make([]TypeLeaf, 0, len(x.Leaves)+len(y.Leaves))
+		leaves = append(leaves, x.Leaves...)
+		leaves = append(leaves, y.Leaves...)
+		return TypeDesc{Leaves: leaves}
+
+	case *syntax.Ident:
+		return TypeDesc{Leaves: []TypeLeaf{fcomp.typeIdentLeaf(e, nil)}}
+
+	case *syntax.DotExpr:
+		if root, path, ok := dottedTypeName(e); ok {
+			return TypeDesc{Leaves: []TypeLeaf{fcomp.typeIdentLeaf(root, path)}}
+		}
+		return unsupportedTypeDesc("invalid type expression")
+
+	case *syntax.IndexExpr:
+		if compileCollectionTypeName(e.X) {
+			return unsupportedTypeDesc("isinstance cannot be used with parameterized collection types")
+		}
+		return unsupportedTypeDesc("isinstance cannot be used with parameterized types")
+
+	case *syntax.TupleExpr:
+		return unsupportedTypeDesc("isinstance cannot be used with parameterized collection types")
+
+	case *syntax.EllipsisExpr:
+		return unsupportedTypeDesc("isinstance cannot be used with ellipsis")
+
+	default:
+		return unsupportedTypeDesc("invalid type expression")
+	}
+}
+
+func unsupportedTypeDesc(msg string) TypeDesc {
+	return TypeDesc{Leaves: []TypeLeaf{{Kind: TypeUnsupported, Msg: msg}}}
+}
+
+func (fcomp *fcomp) typeIdentLeaf(id *syntax.Ident, path []string) TypeLeaf {
+	bind, ok := id.Binding.(*resolve.Binding)
+	if !ok || bind.Scope == resolve.Undefined {
+		return TypeLeaf{Kind: TypeUnsupported, Msg: "undefined type " + id.Name}
+	}
+	if bind.Scope == resolve.TypeParam {
+		return TypeLeaf{Kind: TypeUnsupported, Msg: "isinstance cannot be used with type parameters"}
+	}
+	if len(path) > 0 {
+		path = append([]string(nil), path...)
+	}
+	return TypeLeaf{
+		Kind:  TypeRef,
+		Scope: bind.Scope,
+		Index: uint32(bind.Index),
+		Name:  id.Name,
+		Path:  path,
+	}
+}
+
+func dottedTypeName(e syntax.Expr) (*syntax.Ident, []string, bool) {
+	switch e := e.(type) {
+	case *syntax.Ident:
+		return e, nil, true
+	case *syntax.DotExpr:
+		root, path, ok := dottedTypeName(e.X)
+		if !ok || e.Name == nil {
+			return nil, nil, false
+		}
+		return root, append(path, e.Name.Name), true
+	}
+	return nil, nil, false
+}
+
+func compileCollectionTypeName(e syntax.Expr) bool {
+	switch e := e.(type) {
+	case *syntax.ParenExpr:
+		return compileCollectionTypeName(e.X)
+	case *syntax.Ident:
+		switch e.Name {
+		case "list", "dict", "set", "tuple":
+			return true
+		}
+	case *syntax.DotExpr:
+		if e.Name != nil {
+			switch e.Name.Name {
+			case "list", "dict", "set", "tuple":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type summand struct {

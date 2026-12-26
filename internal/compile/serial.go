@@ -20,6 +20,8 @@ package compile
 //	names		[]string
 //	numconsts	varint
 //	consts		[]Constant
+//	numtypedescs	varint
+//	typedescs	[]TypeDesc
 //	numglobals	varint
 //	globals		[]Ident
 //	toplevel	Funcode
@@ -49,6 +51,20 @@ package compile
 // Ident:
 //	filename	string
 //	line, col	varint
+//
+// TypeDesc:
+//	name		string
+//	numleaves	varint
+//	leaves		[]TypeLeaf
+//
+// TypeLeaf:
+//	kind		varint		# 0=ref 1=unsupported
+//	scope		varint
+//	index		varint
+//	name		string
+//	numpath		varint
+//	path		[]string
+//	msg		string
 //
 // Constant:                            # type      data
 //      type            varint          # 0=string  string
@@ -89,6 +105,7 @@ import (
 	"slices"
 	"unsafe"
 
+	"go.starlark.net/resolve"
 	"go.starlark.net/syntax"
 )
 
@@ -124,6 +141,22 @@ func (prog *Program) Encode() []byte {
 		case *big.Int:
 			e.int(4)
 			e.string(c.Text(10))
+		}
+	}
+	e.int(len(prog.TypeDescs))
+	for _, desc := range prog.TypeDescs {
+		e.string(desc.Name)
+		e.int(len(desc.Leaves))
+		for _, leaf := range desc.Leaves {
+			e.int(int(leaf.Kind))
+			e.int(int(leaf.Scope))
+			e.int(int(leaf.Index))
+			e.string(leaf.Name)
+			e.int(len(leaf.Path))
+			for _, part := range leaf.Path {
+				e.string(part)
+			}
+			e.string(leaf.Msg)
 		}
 	}
 	e.bindings(prog.Globals)
@@ -267,6 +300,27 @@ func DecodeProgram(data []byte) (_ *Program, err error) {
 		constants[i] = c
 	}
 
+	typeDescs := make([]TypeDesc, d.int())
+	for i := range typeDescs {
+		desc := TypeDesc{Name: d.string()}
+		desc.Leaves = make([]TypeLeaf, d.int())
+		for j := range desc.Leaves {
+			leaf := TypeLeaf{
+				Kind:  TypeKind(d.int()),
+				Scope: resolve.Scope(d.int()),
+				Index: uint32(d.int()),
+				Name:  d.string(),
+			}
+			leaf.Path = make([]string, d.int())
+			for k := range leaf.Path {
+				leaf.Path[k] = d.string()
+			}
+			leaf.Msg = d.string()
+			desc.Leaves[j] = leaf
+		}
+		typeDescs[i] = desc
+	}
+
 	globals := d.bindings()
 	toplevel := d.function()
 	funcs := make([]*Funcode, d.int())
@@ -279,6 +333,7 @@ func DecodeProgram(data []byte) (_ *Program, err error) {
 		Loads:     loads,
 		Names:     names,
 		Constants: constants,
+		TypeDescs: typeDescs,
 		Globals:   globals,
 		Functions: funcs,
 		Toplevel:  toplevel,
